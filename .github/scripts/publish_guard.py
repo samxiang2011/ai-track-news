@@ -43,6 +43,19 @@ MAX_BINARY_PROVENANCE_PATH_BYTES = 1024
 MAX_BINARY_PROVENANCE_BLOB_BYTES = 16 * 1024 * 1024
 MAX_BINARY_PROVENANCE_TEXT_BYTES = 8 * 1024 * 1024
 MAX_BINARY_PROVENANCE_TOTAL_BYTES = 64 * 1024 * 1024
+# An exact capacity profile only. The caller must still supply every contract.
+FACT_CSV_LIMIT = 32 * 1024 * 1024
+FACT_LINE_LIMIT = 8 * 1024 * 1024
+FACT_TABLES = ("fact_model_usage_daily", "fact_provider_model_daily")
+WEEKLY_PAIRS = {
+    f"warehouse/{table}.parquet": f"warehouse/{table}.csv"
+    for table in ("dim_author", "dim_entity", "dim_model_catalog",
+                  "dim_model_tags", "dim_provider", *FACT_TABLES)
+}
+FACT_ROLES = {
+    WEEKLY_PAIRS[f"warehouse/{table}.parquet"]: role
+    for table, role in zip(FACT_TABLES, ("author_csv", "provider_csv"))
+}
 REGULAR_BLOB_MODES = frozenset({"100644", "100755"})
 
 OID_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
@@ -109,6 +122,22 @@ class PublishGuardError(RuntimeError):
     """A validation or read failure that prevents a trustworthy verdict."""
 
 
+class _Diagnostic(PublishGuardError):
+    """Only fixed labels and integer counters ever reach the CLI."""
+
+    def __init__(self, code: str, role: str, **counts: int):
+        super().__init__(code)
+        self.message = " ".join([f"code={code}", f"stage={role}"] +
+                                [f"{k}={int(v)}" for k, v in counts.items()])
+
+
+class _Overflow(PublishGuardError):
+    def __init__(self, observed: int, limit: int):
+        super().__init__("git query output exceeds its limit")
+        self.observed = observed
+        self.limit = limit
+
+
 @dataclass(frozen=True)
 class RuleMatch:
     rule: str
@@ -139,12 +168,14 @@ class Finding:
 class ScanResult:
     commits: tuple[str, ...]
     findings: tuple[Finding, ...]
+    capacity: tuple[str, ...] = ()
 
 
 @dataclass
 class _ReadBudget:
     limit: int
     used: int = 0
+    notices: list[str] | None = None
 
     @property
     def remaining(self) -> int:
@@ -185,6 +216,7 @@ def _run_git_bytes(
     *,
     allowed_codes: frozenset[int] = frozenset({0}),
     max_bytes: int = MAX_METADATA_BYTES,
+    on_chunk: Callable[[bytes], None] | None = None,
 ) -> tuple[bytes, int]:
     if max_bytes < 0:
         raise PublishGuardError("git output limit is invalid")
@@ -213,8 +245,11 @@ def _run_git_bytes(
                 if total > max_bytes:
                     process.kill()
                     process.wait()
-                    raise PublishGuardError("git query output exceeds its limit")
-                chunks.append(chunk)
+                    raise _Overflow(total, max_bytes)
+                if on_chunk is None:
+                    chunks.append(chunk)
+                else:
+                    on_chunk(chunk)
             return_code = process.wait()
         except BaseException:
             if process.poll() is None:
@@ -703,6 +738,11 @@ def _commit_tree_paths(repo: Path, commit: str) -> set[str]:
     return set(_commit_tree_entries(repo, commit))
 
 
+def _near(notices: list[str] | None, role: str, size: int, limit: int) -> None:
+    if notices is not None and size * 5 >= limit * 4:
+        notices.append(f"stage={role} bytes={size} limit={limit}")
+
+
 def _read_commit_blob(
     repo: Path,
     commit: str,
@@ -710,19 +750,79 @@ def _read_commit_blob(
     *,
     per_blob_limit: int,
     budget: _ReadBudget,
+    role: str = "binary",
+    consume: Callable[[bytes], None] | None = None,
 ) -> bytes:
-    if per_blob_limit < 1 or budget.remaining < 1:
-        raise PublishGuardError("binary provenance data exceeds its limit")
-    data = bytes(
-        run_git(
-            repo,
-            ["cat-file", "blob", f"{commit}:{path}"],
-            text=False,
-            max_bytes=min(per_blob_limit, budget.remaining),
-        )
-    )
-    budget.consume(len(data))
+    selector = f"{commit}:{path}"
+    try:
+        raw = bytes(run_git(repo, ["cat-file", "-s", selector], text=False, max_bytes=128))
+        if not raw.strip().isdigit():
+            raise _Diagnostic("object_size", role)
+        size = int(raw)
+        counters = dict(bytes=size, limit=per_blob_limit, used=budget.used, total=budget.limit)
+        if size > per_blob_limit or per_blob_limit < 1:
+            raise _Diagnostic("file_limit", role, **counters)
+        if size > budget.remaining or budget.remaining < 1:
+            raise _Diagnostic("aggregate_limit", role, **counters)
+        # Size is an early refusal only. Re-enforce it on actual bytes from Git.
+        seen = 0
+
+        def take(chunk: bytes) -> None:
+            nonlocal seen
+            seen += len(chunk)
+            if consume is not None:
+                consume(chunk)
+
+        data, _ = _run_git_bytes(repo, ["cat-file", "blob", selector], max_bytes=size,
+                                 on_chunk=take if consume is not None else None)
+        if (len(data) if consume is None else seen) != size:
+            raise _Diagnostic("object_length", role)
+    except _Diagnostic:
+        raise
+    except _Overflow as exc:
+        raise _Diagnostic("object_length", role, observed_min=exc.observed, limit=exc.limit) from exc
+    except (PublishGuardError, OSError) as exc:
+        raise _Diagnostic("object_read", role) from exc
+    budget.consume(size)
+    _near(budget.notices, role, size, per_blob_limit)
     return data
+
+
+class _TextLines:
+    """Bound LF-delimited buffers, preserving str.splitlines on complete UTF-8 input."""
+
+    def __init__(self, role: str, check: Callable[[int, str], None]):
+        self.role = role
+        self.check = check
+        self.number = 0
+        self.pending = bytearray()
+
+    def feed(self, data: bytes) -> None:
+        if b"\0" in data:
+            raise _Diagnostic("nul", self.role)
+        pos = 0
+        while pos < len(data):
+            lf = data.find(b"\n", pos)
+            end = len(data) if lf < 0 else lf + 1
+            size = len(self.pending) + end - pos
+            if size > FACT_LINE_LIMIT:
+                raise _Diagnostic("line_limit", self.role, observed_min=size, limit=FACT_LINE_LIMIT)
+            self.pending.extend(data[pos:end])
+            if lf >= 0:
+                self.finish()
+            pos = end
+
+    def finish(self) -> None:
+        if not self.pending:
+            return
+        try:
+            text = self.pending.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _Diagnostic("utf8", self.role) from exc
+        self.pending.clear()
+        for line in text.splitlines():
+            self.number += 1
+            self.check(self.number, line)
 
 
 def _binary_provenance_findings(
@@ -734,6 +834,7 @@ def _binary_provenance_findings(
     *,
     budget: _ReadBudget,
     line_policy: LinePolicy,
+    weekly_facts: bool = False,
 ) -> list[Finding]:
     """Verify one exact contract; binary inspection is deliberately raw-only."""
     binary_entry = commit_entries.get(binary_path)
@@ -768,22 +869,10 @@ def _binary_provenance_findings(
         for match in _binary_matches(binary_data)
     ]
 
-    companion_data = _read_commit_blob(
-        repo,
-        commit,
-        companion_path,
-        per_blob_limit=MAX_BINARY_PROVENANCE_TEXT_BYTES,
-        budget=budget,
-    )
-    if b"\0" in companion_data:
-        raise PublishGuardError("binary provenance companion is not text")
-    try:
-        companion_text = companion_data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise PublishGuardError("binary provenance companion is not UTF-8") from exc
-
+    del binary_data
     frozen_paths = frozenset(commit_entries)
-    for line_number, line in enumerate(companion_text.splitlines(), start=1):
+
+    def check(line_number: int, line: str) -> None:
         for match in line_policy(companion_path, line, frozen_paths):
             findings.append(
                 Finding(
@@ -796,7 +885,17 @@ def _binary_provenance_findings(
                 )
             )
             if len(findings) > MAX_FINDINGS:
-                raise PublishGuardError("finding count exceeds its limit")
+                raise _Diagnostic("findings_limit", "scan", observed_min=MAX_FINDINGS+1, limit=MAX_FINDINGS)
+
+    role = FACT_ROLES.get(companion_path, "companion")
+    lines = _TextLines(role, check)
+    _read_commit_blob(
+        repo, commit, companion_path,
+        per_blob_limit=(FACT_CSV_LIMIT if weekly_facts and companion_path in FACT_ROLES
+                        else MAX_BINARY_PROVENANCE_TEXT_BYTES),
+        budget=budget, role=role, consume=lines.feed,
+    )
+    lines.finish()
     return findings
 
 
@@ -979,7 +1078,7 @@ def _deduplicate(findings: Iterable[Finding]) -> list[Finding]:
     for finding in findings:
         by_key[finding.key()] = finding
         if len(by_key) > MAX_FINDINGS:
-            raise PublishGuardError("finding count exceeds its limit")
+            raise _Diagnostic("findings_limit", "scan", observed_min=MAX_FINDINGS+1, limit=MAX_FINDINGS)
     return sorted(
         by_key.values(),
         key=lambda item: (
@@ -1000,6 +1099,8 @@ def scan_commits(
     path_policy: PathPolicy = public_path_policy,
     binary_provenance: Mapping[str, str] | None = None,
     max_patch_bytes: int = MAX_PATCH_BYTES,
+    _weekly_range: bool = False,
+    _notices: list[str] | None = None,
 ) -> tuple[Finding, ...]:
     """Scan an explicit, ordered commit list with injectable public-safe policy."""
     if max_patch_bytes < 1:
@@ -1013,7 +1114,8 @@ def scan_commits(
 
     findings: list[Finding] = []
     patch_bytes = 0
-    provenance_budget = _ReadBudget(MAX_BINARY_PROVENANCE_TOTAL_BYTES)
+    provenance_budget = _ReadBudget(MAX_BINARY_PROVENANCE_TOTAL_BYTES, notices=_notices)
+    weekly = _weekly_range and contracts == WEEKLY_PAIRS and len(normalized) == 1
     for commit in normalized:
         commit_entries = _commit_tree_entries(repo, commit)
         commit_paths = set(commit_entries)
@@ -1061,11 +1163,12 @@ def scan_commits(
                     contracts[path],
                     commit_entries,
                     budget=provenance_budget,
+                    weekly_facts=weekly,
                     line_policy=line_policy,
                 )
             )
             if len(findings) > MAX_FINDINGS:
-                raise PublishGuardError("finding count exceeds its limit")
+                raise _Diagnostic("findings_limit", "scan", observed_min=MAX_FINDINGS+1, limit=MAX_FINDINGS)
 
         for path in sorted((binary_paths & live_paths) - contracts.keys()):
             findings.append(
@@ -1077,17 +1180,20 @@ def scan_commits(
                 )
             )
             if len(findings) > MAX_FINDINGS:
-                raise PublishGuardError("finding count exceeds its limit")
+                raise _Diagnostic("findings_limit", "scan", observed_min=MAX_FINDINGS+1, limit=MAX_FINDINGS)
 
         remaining = max_patch_bytes - patch_bytes
         if remaining < 1:
-            raise PublishGuardError("patch data exceeds its limit")
-        patch_raw = _commit_patch(
-            repo,
-            commit,
-            excluded_paths=sensitive_paths,
-            max_bytes=remaining,
-        )
+            raise _Diagnostic("patch_limit", "patch", used=patch_bytes, limit=max_patch_bytes)
+        try:
+            patch_raw = _commit_patch(
+                repo, commit, excluded_paths=sensitive_paths, max_bytes=remaining,
+            )
+        except _Overflow as exc:
+            raise _Diagnostic("patch_limit", "patch", observed_min=patch_bytes+exc.observed,
+                              used=patch_bytes, limit=max_patch_bytes) from exc
+        except (PublishGuardError, OSError) as exc:
+            raise _Diagnostic("git_read", "patch") from exc
         patch_bytes += len(patch_raw)
         try:
             patch = patch_raw.decode("utf-8")
@@ -1111,8 +1217,10 @@ def scan_commits(
             )
 
         if len(findings) > MAX_FINDINGS:
-            raise PublishGuardError("finding count exceeds its limit")
+            raise _Diagnostic("findings_limit", "scan", observed_min=MAX_FINDINGS+1, limit=MAX_FINDINGS)
 
+    _near(_notices, "provenance_total", provenance_budget.used, provenance_budget.limit)
+    _near(_notices, "patch_total", patch_bytes, max_patch_bytes)
     return tuple(_deduplicate(findings))
 
 
@@ -1156,13 +1264,23 @@ def scan_range(
     )
     if len(commits) < min_commits:
         raise PublishGuardError("commit range is below its minimum")
+    contracts = validate_binary_provenance(binary_provenance)
+    weekly = (contracts == WEEKLY_PAIRS and min_commits == max_commits == 1
+              and target_remote == "origin" and target_ref == "refs/heads/main")
+    if weekly:
+        parents = str(run_git(verified_repo, ["rev-list", "--parents", "-1", ref_id])).split()
+        if parents != [ref_id, base_id]:
+            raise _Diagnostic("parent_contract", "range")
+    notices: list[str] = []
     findings = list(
         scan_commits(
             verified_repo,
             commits,
             line_policy=line_policy,
             path_policy=path_policy,
-            binary_provenance=binary_provenance,
+            binary_provenance=contracts,
+            _weekly_range=weekly,
+            _notices=notices,
         )
     )
     ref_tree = _commit_tree_paths(verified_repo, ref_id)
@@ -1174,7 +1292,7 @@ def scan_range(
             line_policy=line_policy,
         )
     )
-    return ScanResult(commits, tuple(_deduplicate(findings)))
+    return ScanResult(commits, tuple(_deduplicate(findings)), tuple(notices))
 
 
 def _safe_finding_path(finding: Finding) -> str:
@@ -1222,6 +1340,8 @@ def render_result(result: ScanResult, *, detail_limit: int = DEFAULT_DETAIL_LIMI
     else:
         print(f"- OK: publish guard passed for {len(result.commits)} commit(s).")
 
+    for notice in result.capacity:
+        print(f"- INFO: publish guard capacity >=80% {notice}")
     ordered = [*blocking, *review]
     for finding in ordered[:detail_limit]:
         print(_format_finding(finding))
@@ -1268,14 +1388,21 @@ def main(argv: list[str] | None = None) -> int:
             binary_provenance=binary_provenance,
         )
         return render_result(result)
-    except (PublishGuardError, OSError, UnicodeError):
-        print("- WARN: publish guard could not produce a safe verdict.")
-        return EXIT_ERROR
-    except Exception as exc:  # pragma: no cover - defensive process boundary
-        print(
-            "- WARN: publish guard could not produce a safe verdict "
-            f"({type(exc).__name__})."
-        )
+    except Exception as exc:
+        if isinstance(exc, _Diagnostic):
+            detail = exc.message
+        elif isinstance(exc, _Overflow):
+            detail = f"code=metadata_limit stage=metadata observed_min={exc.observed} limit={exc.limit}"
+        elif isinstance(exc, PublishGuardError):
+            detail = {
+                "binary provenance companion is unavailable": "code=object_missing stage=companion",
+                "binary provenance paths must be regular files": "code=object_type stage=provenance",
+                "git query failed": "code=git_read stage=metadata",
+                "git query could not start": "code=git_read stage=metadata",
+            }.get(str(exc), "code=validation stage=contract")
+        else:
+            detail = "code=io_or_encoding stage=scan" if isinstance(exc, (OSError, UnicodeError)) else "code=internal stage=scan"
+        print(f"- WARN: publish guard could not produce a safe verdict. exit=2 {detail}")
         return EXIT_ERROR
 
 
