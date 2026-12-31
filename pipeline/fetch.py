@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from email.utils import format_datetime
+from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -20,6 +21,7 @@ class FetchResult:
     content: bytes | None
     content_type: str | None
     error: str | None = None
+    retried_502: bool = False
 
 
 def fetch_source(source: Source, timeout: float, dry_run: bool) -> FetchResult:
@@ -50,6 +52,14 @@ def fetch_source(source: Source, timeout: float, dry_run: bool) -> FetchResult:
             "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9",
         },
     )
+    result = _fetch_rss(source, request, timeout)
+    if source.id == "hnrss-llm" and result.error and result.error.startswith("HTTP 502:"):
+        sleep(1)
+        return replace(_fetch_rss(source, request, timeout), retried_502=True)
+    return result
+
+
+def _fetch_rss(source: Source, request: Request, timeout: float) -> FetchResult:
     try:
         with urlopen(request, timeout=timeout) as response:  # nosec B310: public feeds only.
             content_type = response.headers.get("Content-Type")
@@ -62,6 +72,7 @@ def fetch_source(source: Source, timeout: float, dry_run: bool) -> FetchResult:
             content_type=content_type,
         )
     except HTTPError as exc:
+        exc.close()
         return _error_result(source, f"HTTP {exc.code}: {exc.reason}")
     except URLError as exc:
         return _error_result(source, f"URL error: {exc.reason}")

@@ -71,10 +71,22 @@ cluster/origin fields.
 The M1 gate is at least 80% healthy include sources over the validation window.
 Probe sources are exploratory and excluded from the gate denominator.
 
-The health report uses the latest clean streak across live manifests. It stays
-`pending` until the streak covers the 72-hour evidence window, returns `fail` if
-the latest live run misses the health gate, and returns `pass` only after the
-window is covered without excessive run gaps. The default run-gap tolerance is 14
-hours: the collector is scheduled every six hours and GitHub Actions' cron is
-best-effort, so one late or skipped run is tolerated while two in a row are
-still flagged.
+The report shows both the gaps between observed runs and the gaps between
+qualifying runs. It checks the most recent qualifying run's age even if the
+next run has yet to arrive. A gap or age above 14 hours fails acceptance,
+including during the initial 72-hour window. A recent failed health gate
+also fails acceptance. A pass requires a full clean window. With no data,
+the result is pending. The scheduled workflow reports warnings and keeps
+publishing valid batches. To evaluate freshness during an outage, run the
+report independently of the collector.
+
+The collector accepts plain XML and bounded gzip responses for DeepMind.
+The cs.AI feed uses arXiv's RSS host. Its category and item IDs are unchanged.
+An empty successful response still contributes zero healthy sources.
+
+HN LLM retries a 502 once. The workflow opts into `--hn-llm-upstream` to
+query the same public title search directly via Algolia after two consecutive
+502s. Only a validated first page is eligible for the usual normalization,
+per-source limit and deduplication. The manifest keeps the RSS failure and
+records the fallback separately, even when it recovers items. The CLI defaults
+to no upstream query and dry runs never use it.

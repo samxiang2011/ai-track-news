@@ -6,9 +6,11 @@ import json
 import os
 from pathlib import Path
 import sys
+from urllib.error import HTTPError
 
 from .config import Source, load_sources
 from .fetch import fetch_source
+from . import hn_upstream
 from .normalize import Item, dedupe_items, normalize_entry
 from .parse import parse_feed
 from .storage import (
@@ -53,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
                     content=None,
                     content_type=fetched.content_type,
                     error=f"parse error: {type(exc).__name__}: {exc}",
+                    retried_502=fetched.retried_502,
                 )
 
         source_results.append(
@@ -66,6 +69,25 @@ def main(argv: list[str] | None = None) -> int:
                 "m1_action": source.m1_action,
             }
         )
+        if fetched.retried_502:
+            source_results[-1]["retried_502"] = True
+        if (args.hn_llm_upstream and not args.dry_run and source.id == "hnrss-llm"
+                and source.url == hn_upstream.RSS and fetched.retried_502
+                and fetched.status == "failed" and (fetched.error or "").startswith("HTTP 502:")):
+            # Keep the primary failure visible to the existing health gate.
+            fallback = {"source": "hn.algolia.com", "status": "failed", "item_count": 0}
+            source_results[-1]["fallback"] = fallback
+            try:
+                entries = hn_upstream.read_upstream(source, args.timeout)
+                received = datetime.now(timezone.utc)
+                normalized = [
+                    normalize_entry(entry, received)
+                    for entry in entries[:max(0, args.max_items_per_source)]
+                ]
+                items.extend(normalized)
+                fallback.update(status="success", item_count=len(normalized), fetched_at=_iso(received))
+            except Exception as exc:  # noqa: BLE001 - isolate and never export response text.
+                fallback["error"] = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
 
     deduped_items = dedupe_items(items)
     # Live snapshots hold only items no earlier committed snapshot recorded.
@@ -108,6 +130,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="Use synthetic feeds and dry-run output paths.",
     )
     parser.add_argument("--include-probes", action="store_true", help="Also run probe sources.")
+    parser.add_argument(
+        "--hn-llm-upstream", action="store_true",
+        help="Opt in to one upstream query after two HN LLM 502s.",
+    )
     parser.add_argument("--limit-sources", type=int, default=None)
     parser.add_argument("--max-items-per-source", type=int, default=20)
     parser.add_argument("--timeout", type=float, default=20.0)
