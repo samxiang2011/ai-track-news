@@ -63,6 +63,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.github_summary:
         wrote_summary = write_github_summary(markdown)
         report["github_summary_written"] = wrote_summary
+        if report["cadence"]["overdue"] and os.environ.get("GITHUB_ACTIONS") == "true":
+            print("::warning title=M1 collection cadence::Qualified-run interval exceeds the tolerance.", file=sys.stderr)
 
     if args.format == "json":
         print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
@@ -176,12 +178,19 @@ def build_report(
     clean_hours = _hours_between(clean_since, now) if clean_since else 0.0
     gap_runs = _gap_relevant_runs(clean_streak, window_start)
     max_gap = _max_gap_hours(gap_runs)
+    # A source failure resets the quality streak but cannot erase a delivery gap.
+    observed = [r for r in eligible_runs if r.started_at <= now]
+    all_intervals = _gap_relevant_runs(observed, window_start)
+    qualified = _gap_relevant_runs([r for r in observed if r.is_clean(min_health)], window_start)
+    interval = _max_gap_hours(qualified)
+    age = _hours_between(qualified[-1].started_at, now) if qualified else None
 
     verdict, reason = _verdict(
         latest=latest,
         recent_runs=recent_runs,
         clean_hours=clean_hours,
-        max_gap=max_gap,
+        max_gap=interval,
+        age=age,
         window_hours=window_hours,
         min_health=min_health,
         max_gap_hours=max_gap_hours,
@@ -233,6 +242,12 @@ def build_report(
             "max_gap_hours": round(max_gap, 2),
         },
         "latest_run": latest_payload,
+        "cadence": {
+            "max_observed_gap_hours": round(_max_gap_hours(all_intervals), 2),
+            "max_qualified_gap_hours": round(interval, 2),
+            "latest_qualified_age_hours": round(age, 2) if age is not None else None,
+            "overdue": interval > max_gap_hours or (age is not None and age > max_gap_hours),
+        },
         "include_source_failures": source_failures,
         "demotion_candidates": demotion_candidates,
         "verdict": {
@@ -247,6 +262,7 @@ def format_markdown(report: dict[str, Any]) -> str:
     criteria = report["criteria"]
     window = report["window"]
     streak = report["current_clean_streak"]
+    age = report["cadence"]["latest_qualified_age_hours"]
     latest = report["latest_run"]
 
     lines = [
@@ -281,6 +297,9 @@ def format_markdown(report: dict[str, Any]) -> str:
         f"| Average health | {_optional_percent(window['average_health_ratio'])} |",
         f"| Minimum health | {_optional_percent(window['minimum_health_ratio'])} |",
         f"| Deduped items | {window['total_new_items']} |",
+        f"| Latest qualified run age | {_hours(age) if age is not None else 'unknown'} |",
+        f"| Maximum observed run gap | {_hours(report['cadence']['max_observed_gap_hours'])} |",
+        f"| Maximum qualified run gap | {_hours(report['cadence']['max_qualified_gap_hours'])} |",
         "",
         "## Current Clean Streak",
         "",
@@ -389,12 +408,17 @@ def _verdict(
     recent_runs: list[RunRecord],
     clean_hours: float,
     max_gap: float,
+    age: float | None,
     window_hours: float,
     min_health: float,
     max_gap_hours: float,
 ) -> tuple[str, str]:
     if latest is None:
         return "pending", "No live manifests are available yet."
+    if age is not None and age > max_gap_hours:
+        return "fail", f"Latest qualified run age {_hours(age)} exceeds the {_hours(max_gap_hours)} tolerance."
+    if max_gap > max_gap_hours:
+        return "fail", f"Observed qualified run gap {_hours(max_gap)} exceeds the {_hours(max_gap_hours)} tolerance."
     if not recent_runs:
         return "pending", "No live M1 runs were found in the lookback window."
     if not latest.is_clean(min_health):
@@ -410,14 +434,8 @@ def _verdict(
                 f"{_hours(window_hours)} evidence window yet."
             ),
         )
-    if max_gap > max_gap_hours:
-        return (
-            "fail",
-            (
-                "The current clean streak covers the window, but the observed run gap "
-                f"{_hours(max_gap)} exceeds the {_hours(max_gap_hours)} tolerance."
-            ),
-        )
+    if age is None:
+        return "pending", "No qualified run has been observed yet."
     return "pass", "The current clean streak covers the evidence window and meets the health gate."
 
 

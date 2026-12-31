@@ -30,7 +30,7 @@ jobs:
           python-version: "3.11"
 
       - name: Run M1 collection
-        run: python -m pipeline.run_m1
+        run: python -m pipeline.run_m1 --hn-llm-upstream
 
       - name: Report M1 health
         run: python -m pipeline.report_m1_health --github-summary

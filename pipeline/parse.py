@@ -5,9 +5,12 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
 import re
+import zlib
 from xml.etree import ElementTree
 
 from .config import Source
+
+_MAX_DEEP_MIND_XML = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -20,6 +23,12 @@ class RawEntry:
 
 
 def parse_feed(source: Source, content: bytes) -> list[RawEntry]:
+    # The DeepMind endpoint can send gzip bytes without Content-Encoding.
+    if source.id == "google-deepmind-blog" and content.startswith(b"\x1f\x8b"):
+        inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        content = inflater.decompress(content, _MAX_DEEP_MIND_XML + 1)
+        if len(content) > _MAX_DEEP_MIND_XML or not inflater.eof or inflater.unused_data:
+            raise ValueError("invalid or oversized DeepMind gzip feed")
     root = ElementTree.fromstring(content)
     root_name = _local_name(root.tag)
     if root_name == "rss":
